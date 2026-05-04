@@ -226,4 +226,135 @@ void main() {
       await b.close();
     });
   });
+
+  group('CanAdapter — capability dispatch (0.2.0)', () {
+    test('can.send_frame routes to send path', () async {
+      final transport = InMemoryCanTransport.loopback();
+      final adapter = CanAdapter(deviceId: 'bus', transport: transport);
+      await adapter.connect();
+      final r = await adapter.execute(const Command(
+        action: 'can.send_frame', target: 'can/100',
+        args: {'data': [0x10, 0x20]},
+      ));
+      expect(r.status, CommandStatus.completed);
+      expect(transport.sent.first.id, 100);
+    });
+
+    test('can.subscribe_frames validates filter URI', () async {
+      final transport = InMemoryCanTransport.loopback();
+      final adapter = CanAdapter(deviceId: 'bus', transport: transport);
+      final ok = await adapter.execute(const Command(
+        action: 'can.subscribe_frames', target: 'can/#',
+      ));
+      expect(ok.status, CommandStatus.completed);
+      final bad = await adapter.execute(const Command(
+        action: 'can.subscribe_frames', target: '',
+      ));
+      expect(bad.status, CommandStatus.rejected);
+    });
+
+    test('canopen.sdo_read sends 0x40 + index/sub on 0x600+nodeId; '
+        'matches response on 0x580+nodeId', () async {
+      final a = InMemoryCanTransport.paired();
+      final b = InMemoryCanTransport.paired();
+      a.pairWith(b);
+      await a.open();
+      await b.open();
+      final adapter = CanAdapter(deviceId: 'bus', transport: a);
+      // Stub server: when receiving on 0x602, reply on 0x582.
+      b.incoming.listen((f) async {
+        if (f.id == 0x602) {
+          await b.send(CanFrame.build(
+            id: 0x582, extended: false,
+            data: [0x43, f.data[1], f.data[2], f.data[3], 0x12, 0x34, 0x56, 0x78],
+          ));
+        }
+      });
+      final r = await adapter.execute(const Command(
+        action: 'canopen.sdo_read', target: '',
+        args: {'nodeId': 2, 'index': 0x1018, 'subIndex': 1},
+      ));
+      expect(r.status, CommandStatus.completed);
+      expect(r.result?['response'], [0x43, 0x18, 0x10, 0x01, 0x12, 0x34, 0x56, 0x78]);
+    });
+
+    test('canopen.sdo_read times out when no response', () async {
+      final transport = InMemoryCanTransport.loopback();
+      final adapter = CanAdapter(deviceId: 'bus', transport: transport);
+      await adapter.connect();
+      final r = await adapter.execute(const Command(
+        action: 'canopen.sdo_read', target: '',
+        args: {'nodeId': 5, 'index': 0x1000, 'timeoutMs': 30},
+      ));
+      expect(r.status, CommandStatus.failed);
+      expect(r.error?.code, 'timeout');
+    });
+
+    test('canopen.sdo_write encodes expedited 4-byte download', () async {
+      final transport = InMemoryCanTransport.loopback();
+      final adapter = CanAdapter(deviceId: 'bus', transport: transport);
+      await adapter.connect();
+      final r = await adapter.execute(const Command(
+        action: 'canopen.sdo_write', target: '',
+        args: {
+          'nodeId': 3, 'index': 0x6040, 'subIndex': 0,
+          'value': [0x06, 0x00], 'timeoutMs': 30,
+        },
+      ));
+      // Loopback delivers our request as the response on 0x583 — we don't
+      // inject one, so this times out. Verify the request frame anyway.
+      expect(r.status, CommandStatus.failed); // timeout
+      expect(transport.sent.first.id, 0x603);
+      // 2-byte value: n=2, cmd=0x23 | (2<<2) = 0x2B
+      expect(transport.sent.first.data[0], 0x2B);
+      expect(transport.sent.first.data[1], 0x40);
+      expect(transport.sent.first.data[2], 0x60);
+    });
+
+    test('canopen.nmt sends [cs, nodeId] on COB-ID 0x000', () async {
+      final transport = InMemoryCanTransport.loopback();
+      final adapter = CanAdapter(deviceId: 'bus', transport: transport);
+      await adapter.connect();
+      final r = await adapter.execute(const Command(
+        action: 'canopen.nmt', target: '',
+        args: {'cs': 0x01, 'nodeId': 7},
+      ));
+      expect(r.status, CommandStatus.completed);
+      expect(transport.sent.first.id, 0x000);
+      expect(transport.sent.first.data, [0x01, 0x07]);
+    });
+
+    test('j1939.send_pgn (PDU2) builds 29-bit ID with PGN low byte as PS',
+        () async {
+      final transport = InMemoryCanTransport.loopback();
+      final adapter = CanAdapter(deviceId: 'bus', transport: transport);
+      await adapter.connect();
+      // PGN 0xFEF1 → PF=0xFE (≥240, PDU2), PS=0xF1.
+      final r = await adapter.execute(const Command(
+        action: 'j1939.send_pgn', target: '',
+        args: {
+          'pgn': 0xFEF1, 'priority': 6, 'sa': 0x00,
+          'data': [0,0,0,0,0,0,0,0],
+        },
+      ));
+      expect(r.status, CommandStatus.completed);
+      final frame = transport.sent.first;
+      expect(frame.extended, isTrue);
+      expect(frame.id, (6 << 26) | (0xFE << 16) | (0xF1 << 8) | 0x00);
+    });
+
+    test('j1939.subscribe_pgn validates pgn argument', () async {
+      final transport = InMemoryCanTransport.loopback();
+      final adapter = CanAdapter(deviceId: 'bus', transport: transport);
+      final bad = await adapter.execute(const Command(
+        action: 'j1939.subscribe_pgn', target: '',
+      ));
+      expect(bad.status, CommandStatus.rejected);
+      final ok = await adapter.execute(const Command(
+        action: 'j1939.subscribe_pgn', target: '',
+        args: {'pgn': 0x00FE40},
+      ));
+      expect(ok.status, CommandStatus.completed);
+    });
+  });
 }
